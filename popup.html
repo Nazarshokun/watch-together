@@ -18,7 +18,7 @@
   .row button { width:auto; flex:none; }
   input { flex:1; min-width:0; padding:8px 10px; border-radius:8px; border:1px solid var(--line); background:var(--bg); color:var(--fg); font:inherit; letter-spacing:.08em; }
   .or { text-align:center; color:var(--mut); margin:12px 0 4px; font-size:12px; }
-  .code { font:700 26px/1.1 ui-monospace, Menlo, monospace; letter-spacing:.14em; text-align:center; padding:10px; background:var(--soft); border-radius:10px; margin:6px 0; user-select:all; }
+  .code { font:700 19px/1.35 ui-monospace, Menlo, monospace; letter-spacing:.1em; white-space:pre-line; text-align:center; padding:10px; background:var(--soft); border-radius:10px; margin:6px 0; user-select:all; }
   .status { display:flex; align-items:center; gap:6px; margin:8px 0; }
   .dot { width:8px; height:8px; border-radius:50%; background:#9a6700; flex:none; }
   .dot.ok { background:var(--ok); } .dot.bad { background:var(--bad); }
@@ -26,6 +26,9 @@
   .err { color:var(--bad); font-size:12px; margin-top:8px; }
   .box { border:1px solid var(--line); border-radius:8px; padding:8px; margin:8px 0; word-break:break-word; }
   .stack > * + * { margin-top:6px; }
+  .lbl { display:block; color:var(--mut); font-size:12px; margin-bottom:4px; }
+  input.full { display:block; width:100%; margin-bottom:10px; letter-spacing:normal; }
+  .people { margin:-2px 0 6px; }
   [hidden] { display:none !important; }
 </style>
 </head>
@@ -34,10 +37,12 @@
   <h1>Watch Together</h1>
 
   <section id="idle" hidden>
+    <label class="lbl" for="name">Your name (friends see it when you pause or play)</label>
+    <input id="name" class="full" maxlength="24" placeholder="e.g. Anna" autocomplete="off" spellcheck="false">
     <button id="host" class="primary">Start a room on this tab</button>
     <div class="or">or join a friend's room</div>
     <div class="row" style="margin-top:0">
-      <input id="code" placeholder="room code" maxlength="40" autocomplete="off" spellcheck="false">
+      <input id="code" placeholder="paste the invite" autocomplete="off" spellcheck="false">
       <button id="join">Join</button>
     </div>
     <p class="mut">Open the video page first. Each person watches on their own computer; play, pause, seek and speed stay in sync.</p>
@@ -48,6 +53,7 @@
     <div class="code" id="roomCode"></div>
     <button id="copy">Copy invite</button>
     <div class="status"><span class="dot" id="dot"></span><span id="statusText"></span></div>
+    <div class="mut people" id="people" hidden></div>
     <div id="hostPage" class="box" hidden>
       <div class="mut">Host is watching</div>
       <div id="hostTitle"></div>

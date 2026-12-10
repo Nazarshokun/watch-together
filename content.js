@@ -4,15 +4,25 @@
   if (window.__watchTogether) return;
   window.__watchTogether = true;
 
+  // How far apart (seconds) two videos may be before we do something about it.
+  const SEEK_OVER = 1.5;    // routine drift beyond this: jump
+  const NUDGE_OVER = 0.15;  // routine drift beyond this: run slightly fast or slow until caught up
+  const STRICT_OVER = 0.5;  // after someone's play / pause / seek: jump beyond this
+  const NUDGE_MAX = 0.1;    // run at most 10% faster or slower (pitch is kept)
+  const MAX_AGE = 2;        // relay delay we trust (s); older stamps are ignored
+
   let active = false;
   let role = null;
   let current = null;       // the video the user last touched
-  let expected = null;      // last state we synced to: {playing, time, rate, at}
+  let expected = null;      // where the room's video should be: {playing, time, rate, at}
   let suppressUntil = 0;    // ignore our own echoes right after applying a remote change
   let tickTimer = null;
+  let nudge = null;         // {v, base, timer} while we run slightly fast or slow
+  let ourRate = null;       // {value, until}: a playbackRate we just set ourselves
 
   const now = () => performance.now();
   const isVideo = el => el && el.tagName === 'VIDEO';
+  const isTop = window === window.top;
 
   function allVideos(root = document) {
     const out = [...root.querySelectorAll('video')];
@@ -32,11 +42,19 @@
     return best;
   }
 
-  const stateOf = v => ({ playing: !v.paused && !v.ended, time: v.currentTime, rate: v.playbackRate });
+  // While nudging, report the speed the user chose, not the nudged one.
+  const baseRate = v => (nudge && nudge.v === v ? nudge.base : v.playbackRate);
+  const stateOf = v => ({ playing: !v.paused && !v.ended, time: v.currentTime, rate: baseRate(v), wall: Date.now() });
 
   function expectedTime() {
     if (!expected) return null;
     return expected.playing ? expected.time + ((now() - expected.at) / 1000) * expected.rate : expected.time;
+  }
+
+  // Where the sender's video is *now*: its reported time plus how long the message travelled.
+  function targetOf(s) {
+    const age = typeof s.wall === 'number' ? Math.min(MAX_AGE, Math.max(0, (Date.now() - s.wall) / 1000)) : 0;
+    return s.playing ? s.time + age * s.rate : s.time;
   }
 
   function isEcho(v) {
@@ -50,6 +68,57 @@
     try { chrome.runtime.sendMessage(msg).catch(() => {}); } catch { /* extension reloaded */ }
   }
 
+  function setRate(v, r) {
+    ourRate = { value: r, until: now() + 1000 };
+    v.playbackRate = r;
+  }
+
+  function ownRateChange(v) {
+    if (!ourRate || now() > ourRate.until || Math.abs(v.playbackRate - ourRate.value) > 1e-6) return false;
+    ourRate = null;
+    return true;
+  }
+
+  // ---- gentle catch-up ----
+
+  function stopNudge(restore) {
+    if (!nudge) return;
+    const n = nudge;
+    nudge = null;
+    clearInterval(n.timer);
+    if (restore && n.v.playbackRate !== n.base) setRate(n.v, n.base);
+  }
+
+  // drift > 0: we are ahead of the room; < 0: behind.
+  function steer(v, drift, base) {
+    if (Math.abs(drift) < NUDGE_OVER) { stopNudge(true); return; }
+    if (!nudge || nudge.v !== v) {
+      stopNudge(true);
+      nudge = { v, base, timer: setInterval(checkNudge, 250) };
+    }
+    nudge.base = base;
+    setNudgeRate(v, drift);
+  }
+
+  function setNudgeRate(v, drift) {
+    const adj = Math.max(-NUDGE_MAX, Math.min(NUDGE_MAX, -drift / 5));  // close the gap in about 5 s, capped
+    const rate = nudge.base * (1 + adj);
+    if (Math.abs(v.playbackRate - rate) > 0.01 * nudge.base) setRate(v, rate);
+  }
+
+  function checkNudge() {
+    const n = nudge;
+    if (!n) return;
+    const v = n.v;
+    if (!active || !v.isConnected || v.paused || !expected || !expected.playing) return stopNudge(true);
+    const drift = v.currentTime - expectedTime();
+    const overshot = (v.playbackRate - n.base) * drift > 0;  // running fast while already ahead, or slow while behind
+    if (Math.abs(drift) < 0.05 || overshot || Math.abs(drift) > SEEK_OVER) return stopNudge(true);
+    setNudgeRate(v, drift);
+  }
+
+  // ---- local changes -> room ----
+
   // Media events don't bubble, but they do pass the capture phase on document.
   for (const type of ['play', 'pause', 'seeked', 'ratechange']) {
     document.addEventListener(type, e => {
@@ -57,6 +126,10 @@
       if (!active || !isVideo(v)) return;
       const r = v.getBoundingClientRect();
       if (r.width * r.height < 200 * 100 && v !== current) return; // thumbnails, previews
+      if (type === 'ratechange') {
+        if (ownRateChange(v)) return;              // our own catch-up or restore
+        if (nudge && nudge.v === v) stopNudge(false); // the user picked a speed: that is the new base
+      }
       current = v;
       if (isEcho(v)) return;
       const s = stateOf(v);
@@ -65,28 +138,43 @@
     }, true);
   }
 
-  async function apply(s, strict, quiet) {
+  // ---- room -> this video ----
+
+  async function apply(s, strict, quiet, by) {
     const v = pick();
     if (!v || !s) return;
+    const target = targetOf(s);
     const cur = stateOf(v);
-    const drift = Math.abs(cur.time - s.time);
-    const limit = strict ? 0.5 : 1.5;
-    expected = { ...s, at: now() };
-    if (!strict && cur.playing === s.playing && cur.rate === s.rate && drift < limit) return;
+    const drift = v.currentTime - target;
+    expected = { playing: s.playing, time: target, rate: s.rate, at: now() };
 
+    // Routine heartbeat while both play the same way: catch up smoothly instead of jumping.
+    if (!strict && cur.playing === s.playing && cur.rate === s.rate && Math.abs(drift) <= SEEK_OVER) {
+      if (s.playing) steer(v, drift, s.rate);
+      return;
+    }
+
+    const who = by || 'A friend';
+    let note;
+    if (cur.playing !== s.playing) note = `${s.playing ? '▶' : '⏸'} ${who} ${s.playing ? 'pressed play' : 'paused'} at ${fmt(target)}`;
+    else if (cur.rate !== s.rate) note = `${who} set speed to ${s.rate}×`;
+    else if (Math.abs(drift) > STRICT_OVER) note = `${who} jumped to ${fmt(target)}`;
+    else note = `${s.playing ? '▶' : '⏸'} ${who} ${s.playing ? 'pressed play' : 'paused'} at ${fmt(target)}`;
+
+    stopNudge(false);
     suppressUntil = now() + 800;
-    if (v.playbackRate !== s.rate) v.playbackRate = s.rate;
-    if (drift > limit) v.currentTime = s.time;
+    if (v.playbackRate !== s.rate) setRate(v, s.rate);
+    if (Math.abs(drift) > (strict ? STRICT_OVER : SEEK_OVER)) v.currentTime = target;
     if (s.playing && v.paused) {
       try { await v.play(); }
       catch {
-        toast('A friend pressed play. Click here to start the video.', () => { v.play().catch(() => {}); });
+        toast(`${who} pressed play. Click here to start the video.`, () => { v.play().catch(() => {}); });
         return;
       }
     } else if (!s.playing && !v.paused) {
       v.pause();
     }
-    if (strict && !quiet) toast(`${s.playing ? '▶ Play' : '⏸ Pause'} at ${fmt(s.time)}`);
+    if (strict && !quiet) toast(note);
   }
 
   function fmt(t) {
@@ -97,7 +185,7 @@
   }
 
   let toastEl = null, toastTimer = null;
-  function toast(text, onClick) {
+  function toast(text, onClick, ms) {
     if (toastEl) toastEl.remove();
     const el = toastEl = document.createElement('div');
     el.textContent = text;
@@ -110,13 +198,14 @@
     if (onClick) el.addEventListener('click', () => { onClick(); el.remove(); }, { once: true });
     (document.fullscreenElement || document.body || document.documentElement).appendChild(el);
     clearTimeout(toastTimer);
-    toastTimer = setTimeout(() => el.remove(), onClick ? 15000 : 2200);
+    toastTimer = setTimeout(() => el.remove(), ms || (onClick ? 15000 : 2500));
   }
 
   function setActive(on, r) {
     const was = active;
     active = !!on;
     role = r || null;
+    if (!active) stopNudge(true);
     clearInterval(tickTimer);
     tickTimer = null;
     if (active && role === 'host') {
@@ -128,13 +217,15 @@
         send({ kind: 'tick', state: stateOf(v) });
       }, 3000);
     }
-    if (active && !was && window === window.top) toast(role === 'host' ? 'Watch Together: room open' : 'Watch Together: joined');
+    if (active && !was && isTop) toast(role === 'host' ? 'Watch Together: room open' : 'Watch Together: joined');
   }
 
   chrome.runtime.onMessage.addListener((m, _sender, sendResponse) => {
     if (!m) return false;
     if (m.kind === 'setActive') setActive(m.active, m.role);
-    else if (m.kind === 'apply' && active) apply(m.state, m.strict, m.quiet);
+    else if (m.kind === 'apply' && active) apply(m.state, m.strict, m.quiet, m.by);
+    else if (m.kind === 'toast' && active && isTop) toast(m.text, null, 4000);
+    else if (m.kind === 'follow' && active && isTop) toast(m.text, () => send({ kind: 'followHost' }), 30000);
     else if (m.kind === 'getState') {
       const v = pick();
       if (v && v.readyState >= 1) sendResponse(stateOf(v)); // frames without a video stay silent

@@ -12,8 +12,8 @@ function render(S) {
   $('err').textContent = S.error || '';
   if (!inRoom) return;
 
-  $('roleLabel').textContent = S.role === 'host' ? 'Your room. Send this code to friends:' : 'Joined room';
-  $('roomCode').textContent = S.code;
+  $('roleLabel').textContent = S.role === 'host' ? 'Your room. Copy the invite and send it to friends:' : 'Joined room';
+  $('roomCode').textContent = S.code.length > 13 ? S.code.slice(0, 13) + '\n' + S.code.slice(13) : S.code;
   $('copy').hidden = S.role !== 'host';
 
   const ok = S.status === 'hosting' || S.status === 'connected';
@@ -26,6 +26,10 @@ function render(S) {
     connected: `Connected · ${people} people watching`,
     error: 'Problem',
   }[S.status] || S.status;
+
+  const names = Array.isArray(S.people) ? S.people : [];
+  $('people').hidden = names.length < 2;
+  $('people').textContent = 'In the room: ' + names.map((n, i) => (i === 0 ? `${n} (host)` : n)).join(', ');
 
   const differentTab = tab && S.tabId !== tab.id;
   $('otherTab').hidden = !differentTab;
@@ -41,8 +45,22 @@ async function act(cmd, extra) {
   render(r);
 }
 
-$('host').onclick = () => act('host');
-$('join').onclick = () => act('join', { code: $('code').value });
+// Ask for a name once; it is kept for next time.
+function needName() {
+  if ($('name').value.trim()) return false;
+  $('err').hidden = false;
+  $('err').textContent = 'Enter your name first.';
+  $('name').focus();
+  return true;
+}
+let nameTimer = null;
+$('name').addEventListener('input', () => {
+  clearTimeout(nameTimer);
+  nameTimer = setTimeout(() => call('setName', { name: $('name').value }), 300);
+});
+
+$('host').onclick = async () => { if (needName()) return; await call('setName', { name: $('name').value }); act('host'); };
+$('join').onclick = async () => { if (needName()) return; await call('setName', { name: $('name').value }); act('join', { code: $('code').value }); };
 $('code').addEventListener('keydown', e => { if (e.key === 'Enter') $('join').click(); });
 $('leave').onclick = () => act('leave');
 $('openHost').onclick = () => act('openHostPage');
@@ -60,5 +78,7 @@ chrome.runtime.onMessage.addListener(m => { if (m && m.kind === 'statusChanged')
 
 (async () => {
   [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
+  const { name } = await chrome.storage.local.get('name');
+  $('name').value = name || '';
   render(await call('status'));
 })();

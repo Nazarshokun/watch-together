@@ -133,34 +133,20 @@ class Mqtt {
 }
 
 // Talks through every broker at once, so two people meet even when one of them
-// cannot reach some broker. Each message carries an id; duplicates are dropped.
+// cannot reach some broker. Every copy is passed on; the room layer (offscreen.js)
+// checks each message's seal and drops the repeats.
 class Relay {
   constructor(handlers) {
-    this.h = handlers;
-    this.seen = new Map();
-    this.n = 0;
-    this.tag = Math.random().toString(36).slice(2, 8);
     const up = () => this.links.filter(l => l.up).length;
     this.links = BROKERS.map(url => new Mqtt({
       onUp: () => { if (up() === 1) handlers.onUp && handlers.onUp(); },
       onDown: () => { if (up() === 0) handlers.onDown && handlers.onDown(); },
-      onMessage: (topic, text) => {
-        const cut = text.indexOf('|');
-        if (cut < 0) return;
-        const id = text.slice(0, cut);
-        if (this.seen.has(id)) return;
-        this.seen.set(id, Date.now());
-        if (this.seen.size > 500) for (const [k, t] of this.seen) if (Date.now() - t > 60000) this.seen.delete(k);
-        handlers.onMessage(topic, text.slice(cut + 1));
-      },
+      onMessage: (topic, text) => handlers.onMessage(topic, text),
     }, url));
   }
   get up() { return this.links.some(l => l.up); }
   subscribe(topic) { this.links.forEach(l => l.subscribe(topic)); }
-  publish(topic, text) {
-    const msg = this.tag + (this.n++).toString(36) + '|' + text;
-    return this.links.map(l => l.publish(topic, msg)).some(Boolean);
-  }
+  publish(topic, text) { return this.links.map(l => l.publish(topic, text)).some(Boolean); }
   close() { this.links.forEach(l => l.close()); }
 }
 
