@@ -4,7 +4,7 @@
 const PREFIX = 'wtogether-';
 const DEFAULT = {
   tabId: null, role: null, code: null, status: 'idle', peers: 0, people: [],
-  hostUrl: null, hostTitle: null, error: null,
+  hostUrl: null, hostTitle: null, offered: null, error: null,
 };
 let S = null;
 
@@ -113,12 +113,15 @@ function added(a, b) {
 }
 
 // New list of people in the room: store it and tell this page who came and went.
-async function setPeople(n, names) {
+// renamed: [old, new] from the host when someone changed their name.
+async function setPeople(n, names, renamed) {
   const old = S.people || [];
   await save({ peers: n, people: names });
   if (!old.length) return;  // first list after joining: nothing to announce
+  if (Array.isArray(renamed) && renamed.length === 2) {
+    return toast(`${String(renamed[0]).slice(0, 24)} is now ${String(renamed[1]).slice(0, 24)}`);
+  }
   const came = added(old, names), went = added(names, old);
-  if (came.length === 1 && went.length === 1) return toast(`${went[0]} is now ${came[0]}`);
   const parts = [...came.map(x => `${x} joined`), ...went.map(x => `${x} left`)];
   if (parts.length) await toast(parts.join(' · '));
 }
@@ -126,11 +129,13 @@ async function setPeople(n, names) {
 const isWebUrl = u => /^https?:\/\//i.test(String(u || ''));
 const short = t => (t && t.length > 80 ? t.slice(0, 77) + '…' : t);
 
-// Guest: if the host is on another page, offer a one-click jump there.
+// Guest: if the host is on another page, offer a one-click jump there. Once per host page:
+// a reconnect does not ask again (the popup's "Open the same page" is always there).
 async function offerFollow(verb) {
-  if (S.role !== 'guest' || !isWebUrl(S.hostUrl) || S.tabId == null) return;
+  if (S.role !== 'guest' || !isWebUrl(S.hostUrl) || S.tabId == null || S.offered === S.hostUrl) return;
   const tab = await chrome.tabs.get(S.tabId).catch(() => null);
   if (!tab || tab.url === S.hostUrl) return;
+  await save({ offered: S.hostUrl });
   const who = S.people[0] || 'The host';
   await toTab({ kind: 'follow', text: `${who} ${verb} ${short(S.hostTitle) || 'another page'}. Click to follow.` });
 }
@@ -197,8 +202,8 @@ async function handle(m, sender) {
       case 'status': await save({ status: m.status, error: m.error || null }); break;
       case 'peers': {
         const names = Array.isArray(m.names) ? m.names : S.people;
-        await setPeople(m.n, names);
-        if (S.role === 'host') toOffscreen({ cmd: 'broadcast', data: { type: 'peers', n: m.n + 1, names } });
+        await setPeople(m.n, names, m.renamed);
+        if (S.role === 'host') toOffscreen({ cmd: 'broadcast', data: { type: 'peers', n: m.n + 1, names, renamed: m.renamed } });
         break;
       }
       case 'peerJoined':
@@ -244,7 +249,7 @@ async function onRemote(d) {
       await offerFollow('switched to');
       break;
     case 'peers':
-      if (guest) await setPeople(Math.max(0, d.n - 1), Array.isArray(d.names) ? d.names : S.people);
+      if (guest) await setPeople(Math.max(0, d.n - 1), Array.isArray(d.names) ? d.names : S.people, d.renamed);
       break;
     case 'state':
       await toTab({ kind: 'apply', state: d.state, strict: true, by: typeof d.by === 'string' ? d.by.slice(0, 24) : '' });

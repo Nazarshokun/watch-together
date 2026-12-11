@@ -9,7 +9,7 @@
   const NUDGE_OVER = 0.15;  // routine drift beyond this: run slightly fast or slow until caught up
   const STRICT_OVER = 0.5;  // after someone's play / pause / seek: jump beyond this
   const NUDGE_MAX = 0.1;    // run at most 10% faster or slower (pitch is kept)
-  const MAX_AGE = 2;        // relay delay we trust (s); older stamps are ignored
+  const MAX_AGE = 2;        // relay delay we trust (s); stamps outside 0..MAX_AGE are ignored
 
   let active = false;
   let role = null;
@@ -18,7 +18,7 @@
   let suppressUntil = 0;    // ignore our own echoes right after applying a remote change
   let tickTimer = null;
   let nudge = null;         // {v, base, timer} while we run slightly fast or slow
-  let ourRate = null;       // {value, until}: a playbackRate we just set ourselves
+  const ownRates = new WeakMap();  // video -> deadlines of ratechange events we caused and still expect
 
   const now = () => performance.now();
   const isVideo = el => el && el.tagName === 'VIDEO';
@@ -53,7 +53,8 @@
 
   // Where the sender's video is *now*: its reported time plus how long the message travelled.
   function targetOf(s) {
-    const age = typeof s.wall === 'number' ? Math.min(MAX_AGE, Math.max(0, (Date.now() - s.wall) / 1000)) : 0;
+    let age = typeof s.wall === 'number' ? (Date.now() - s.wall) / 1000 : 0;
+    if (!(age >= 0 && age <= MAX_AGE)) age = 0;  // a clock we can't trust (yet): don't guess
     return s.playing ? s.time + age * s.rate : s.time;
   }
 
@@ -68,15 +69,22 @@
     try { chrome.runtime.sendMessage(msg).catch(() => {}); } catch { /* extension reloaded */ }
   }
 
+  // Every speed change we make fires one ratechange a moment later. Count them, so ours are
+  // never mistaken for the user's, even when two land before the first event arrives.
   function setRate(v, r) {
-    ourRate = { value: r, until: now() + 1000 };
-    v.playbackRate = r;
+    if (v.playbackRate === r) return;  // no change, no event
+    try { v.playbackRate = r; } catch { return; }  // outside what the browser supports
+    const due = (ownRates.get(v) || []).filter(t => t > now());
+    due.push(now() + 1000);
+    ownRates.set(v, due);
   }
 
   function ownRateChange(v) {
-    if (!ourRate || now() > ourRate.until || Math.abs(v.playbackRate - ourRate.value) > 1e-6) return false;
-    ourRate = null;
-    return true;
+    const due = (ownRates.get(v) || []).filter(t => t > now());
+    const ours = due.length > 0;
+    if (ours) due.shift();
+    ownRates.set(v, due);
+    return ours;
   }
 
   // ---- gentle catch-up ----
@@ -159,7 +167,7 @@
     if (cur.playing !== s.playing) note = `${s.playing ? '▶' : '⏸'} ${who} ${s.playing ? 'pressed play' : 'paused'} at ${fmt(target)}`;
     else if (cur.rate !== s.rate) note = `${who} set speed to ${s.rate}×`;
     else if (Math.abs(drift) > STRICT_OVER) note = `${who} jumped to ${fmt(target)}`;
-    else note = `${s.playing ? '▶' : '⏸'} ${who} ${s.playing ? 'pressed play' : 'paused'} at ${fmt(target)}`;
+    // otherwise nothing visible changes here: no note
 
     stopNudge(false);
     suppressUntil = now() + 800;
@@ -174,7 +182,7 @@
     } else if (!s.playing && !v.paused) {
       v.pause();
     }
-    if (strict && !quiet) toast(note);
+    if (strict && !quiet && note) toast(note);
   }
 
   function fmt(t) {

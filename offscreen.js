@@ -15,7 +15,7 @@ const HEARTBEAT = 5000;     // everyone pings this often
 const GONE_AFTER = 16000;   // silent this long = left
 const WELCOME_WAIT = 15000; // guest gives up on a host that never answers
 const NAME_MAX = 24;
-const MAX_AGE_MS = 120000;  // data or goodbye stamped further than this from now is an old copy: dropped
+const MAX_AGE_MS = 15000;   // a message stamped further than this from now is an old copy: dropped
 const KDF_SALT = 'watch-together/room-key/v3';
 const KDF_ROUNDS = 300000;  // slow on purpose: trying every possible code becomes very expensive
 
@@ -32,6 +32,7 @@ let timers = [];
 const guests = new Map();  // host: guest id -> {seen, name}
 let hostSeen = 0;          // guest: last message from the host
 let welcomed = false;      // guest: got a welcome since the last (re)connect
+let welcomeHts = 0;        // guest: when (host clock) the latest welcome was sent
 let generation = 0;        // goes up on every reset; late work for an old room is dropped
 let outbox = Promise.resolve();  // keeps outgoing messages in order
 let inbox = Promise.resolve();   // keeps incoming messages in order
@@ -115,22 +116,35 @@ function onWire(topic, text) {
     if (!got || gen !== generation || seen.has(got.nonce)) return;
     remember(got.nonce);
     const m = got.msg;
-    if ((m.t === 'data' || m.t === 'bye') && !recent(m)) return;
-    if (role === 'host') onHostMessage(topic, m);
-    else if (role === 'guest') onGuestMessage(topic, m);
+    const ok = fresh(topic, m);
+    if (role === 'host') onHostMessage(topic, m, ok);
+    else if (role === 'guest' && ok) onGuestMessage(topic, m);
+    // Not welcomed yet, but the host is clearly there: it may have missed our hello.
+    else if (role === 'guest' && !welcomed && m.from === 'host' && topic === base + '/all') sayHello();
   }).catch(() => {});
 }
 
 function remember(nonce) {
   const now = Date.now();
   seen.set(nonce, now);
-  if (seen.size > 3000) for (const [n, t] of seen) if (now - t > 600000) seen.delete(n);
+  // Older copies fail the age check anyway, so they need not be remembered.
+  if (seen.size > 500) for (const [n, t] of seen) if (now - t > 2 * MAX_AGE_MS + 60000) seen.delete(n);
 }
 
-// A guest learns the host's clock from its first pong; until then it cannot judge ages.
-function recent(m) {
-  if (role === 'guest' && !samples.length) return true;
-  return typeof m.hts === 'number' && Math.abs(hostNow() - m.hts) < MAX_AGE_MS;
+// Copies a stranger recorded earlier and sends again must not count. A message is fresh
+// when its send time (hts, host clock) is within MAX_AGE_MS of now; repeats inside that
+// window are already dropped as seen.
+// A guest learns the host clock from its first pong: until then it takes only messages to
+// its own new random address, which nobody could have recorded before. Messages to
+// everyone count only once it is welcomed, and only if sent after the welcome: a newcomer
+// has not seen the earlier ones, so it could not tell a replayed copy from the original.
+function fresh(topic, m) {
+  if (typeof m.hts !== 'number') return false;
+  if (role === 'guest') {
+    if (topic === base + '/to/' + me && !samples.length) return true;
+    if (topic === base + '/all' && (!welcomed || m.hts < welcomeHts)) return false;
+  }
+  return Math.abs(hostNow() - m.hts) < MAX_AGE_MS;
 }
 
 // ---- clock ----
@@ -171,6 +185,7 @@ async function reset() {
   seen.clear();
   role = null;
   welcomed = false;
+  welcomeHts = 0;
   hostSeen = 0;
   offset = 0;
   samples = [];
@@ -178,9 +193,10 @@ async function reset() {
 
 // ---- host ----
 
-function roster() {
+// renamed: [old name, new name] when that is the only change, so pages can say so.
+function roster(renamed) {
   const names = [myName || 'Host', ...[...guests.values()].map(g => g.name || 'Friend')];
-  toBg({ ev: 'peers', n: guests.size, names });
+  toBg({ ev: 'peers', n: guests.size, names, renamed });
 }
 
 async function host(id, name) {
@@ -208,17 +224,26 @@ async function host(id, name) {
   });
 }
 
-function onHostMessage(topic, m) {
+function onHostMessage(topic, m, ok) {
   if (topic !== base + '/host' || m.from === 'host') return;
+  if (!ok) {
+    // A guest whose computer clock is off cannot stamp its first hello right. Answer with the
+    // host clock only, so it can correct itself and say hello again; nothing else counts.
+    if (m.t === 'hello' && typeof m.t0 === 'number') pub('/to/' + m.from, { t: 'pong', t0: m.t0, th: Date.now() });
+    return;
+  }
   if (m.t === 'bye') { if (guests.delete(m.from)) roster(); return; }
 
   const name = cleanName(m.name);
   const g = guests.get(m.from);
-  let changed = false;
+  let changed = false, renamed;
   if (!g) { guests.set(m.from, { seen: Date.now(), name }); changed = true; }
-  else { g.seen = Date.now(); if (name && name !== g.name) { g.name = name; changed = true; } }
+  else {
+    g.seen = Date.now();
+    if (name && name !== g.name) { renamed = [g.name || 'Friend', name]; g.name = name; changed = true; }
+  }
   if (typeof m.t0 === 'number') pub('/to/' + m.from, { t: 'pong', t0: m.t0, th: Date.now() });
-  if (changed) roster();
+  if (changed) roster(renamed);
 
   if (m.t === 'hello') {
     toBg({ ev: 'peerJoined', connId: m.from });   // background answers with a welcome
@@ -230,8 +255,11 @@ function onHostMessage(topic, m) {
 
 // ---- guest ----
 
+let lastHello = 0;
 function sayHello() {
-  if (!welcomed) pub('/host', { t: 'hello', name: myName, t0: Date.now() });
+  if (welcomed || Date.now() - lastHello < 800) return;  // at most about once a second
+  lastHello = Date.now();
+  pub('/host', { t: 'hello', name: myName, t0: Date.now() });
 }
 
 async function join(id, name) {
@@ -248,6 +276,10 @@ async function join(id, name) {
     onUp: () => {
       welcomed = false;
       sayHello();
+      // The first hello goes out on whichever relay connected first; say it again once the
+      // others are up too, in case the host is only on those.
+      after(1200, sayHello);
+      after(3000, sayHello);
       const startedAt = Date.now();
       after(WELCOME_WAIT, () => {
         if (!welcomed && hostSeen < startedAt) {
@@ -277,15 +309,25 @@ function onGuestMessage(topic, m) {
   if (m.from !== 'host') return;
   hostSeen = Date.now();
   if (topic === base + '/to/' + me) {
-    if (m.t === 'pong') { clockSample(m.t0, m.th); return; }
+    if (m.t === 'pong') {
+      const first = !samples.length;
+      clockSample(m.t0, m.th);
+      // If our first hello carried a badly wrong clock the host only answered with its clock:
+      // say hello again, now stamped right (does nothing once welcomed).
+      if (first && samples.length) after(1000, sayHello);
+      return;
+    }
     if (m.t === 'data') {
-      if (!welcomed) { welcomed = true; toBg({ ev: 'status', status: 'connected' }); }
+      if (!welcomed) {
+        welcomed = true;
+        welcomeHts = Math.max(welcomeHts, m.hts);
+        toBg({ ev: 'status', status: 'connected' });
+      }
       toBg({ ev: 'remote', data: stampIn(m.d) });
     }
   } else if (topic === base + '/all') {
     if (m.t === 'bye') { toBg({ ev: 'status', status: 'error', error: 'The host closed the room.' }); return; }
     if (m.t === 'data' && m.via !== me) toBg({ ev: 'remote', data: stampIn(m.d) });
-    sayHello();   // host is there but missed our hello (does nothing once welcomed)
   }
 }
 
@@ -295,11 +337,13 @@ async function run(m) {
   switch (m.cmd) {
     case 'host': return host(m.id, m.name);
     case 'join': return join(m.id, m.name);
-    case 'setName':
+    case 'setName': {
+      const was = myName;
       myName = cleanName(m.name);
-      if (role === 'host') roster();
+      if (role === 'host' && was !== myName) roster([was || 'Host', myName || 'Host']);
       else if (role === 'guest') pub('/host', { t: 'ping', name: myName, t0: Date.now() });
       return;
+    }
     case 'leave':
       if (role === 'guest') await pub('/host', { t: 'bye' });
       return reset();
